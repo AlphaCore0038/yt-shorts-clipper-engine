@@ -1,0 +1,75 @@
+# Clipper — protected from version control
+# Secrets & credentials
+.env
+.env.*
+*.env.local
+secrets/
+oauth/
+*.token
+**/credentials.json
+**/client_secret*.json
+
+# Databases and private media
+*.db
+*.sqlite
+*.sqlite3
+source-media/
+media/
+**/*.mp4
+**/*.mkv
+**/*.mov
+**/*.avi
+**/*.webm
+
+# Model weights and ML caches
+*.bin
+*.pt
+*.pth
+*.onnx
+models/
+checkpoints/
+.cache/
+
+# Cache & temporary
+**/.cache/
+.cache/
+**/__pycache__/
+*.pyc
+*.pyo
+target/
+debug/
+*.log
+logs/
+diagnostics-export/
+
+# Build artefacts
+dist/
+build/
+*.exe
+*.msi
+*.rpm
+*.appimage
+.tauri/
+src-tauri/target/
+src-tauri/gen/
+frontend/dist/
+frontend/.vite/
+frontend/node_modules/
+node_modules/
+
+# OS temporary files
+Thumbs.db
+.DS_Store
+desktop.ini
+$RECYCLE.BIN/
+
+# Local config containing secrets
+config.local.toml
+config.local.json
+local-settings.json
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://tauri.app/v2/schema.json",
+  "productName": "Clipper",
+  "version": "0.1.0",
+  "identifier": "com.clipper.app",
+  "build": {
+    "frontendDist": "../frontend/dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "useFrontendDevCommand": true
+  },
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": [
+      {
+        "title": "Clipper",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/mac/icon.icns",
+      "icons/mac/icon_template.icns",
+      "icons/windows/icon.ico"
+    ]
+  }
+}

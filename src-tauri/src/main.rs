@@ -37,14 +37,22 @@ fn main() {
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|_app| {
-            let db_path = std::env::temp_dir().join("clipper.db");
+        .setup(|app| {
+            let app_handle = app.handle();
+            let db_path = app_handle
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve app data dir")
+                .join("clipper.db");
+
+            let parent = db_path.parent().expect("failed to get parent dir");
+            std::fs::create_dir_all(parent).expect("failed to create app data dir");
 
             let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
             let pool = rt
                 .block_on(init_database(&db_path))
                 .expect("failed to initialize database");
-            _app.manage(pool);
+            app_handle.manage(pool);
 
             Ok(())
         })

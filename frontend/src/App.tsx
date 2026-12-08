@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { ProjectLibrary } from './pages/ProjectLibrary';
 import { CreateProject } from './pages/CreateProject';
+import { SourceIngestion } from './pages/SourceIngestion';
 
-type View = 'library' | 'create';
+type View = 'library' | 'create' | 'ingest';
 
 export default function App() {
   const [view, setView] = useState<View>('library');
@@ -24,7 +25,13 @@ export default function App() {
           </div>
         </header>
         <main className="flex-1 overflow-y-auto p-8">
-          {view === 'library' ? <ProjectLibrary onCreate={() => setView('create')} /> : <CreateProject onBack={() => setView('library')} />}
+          {view === 'library' ? (
+            <ProjectLibrary onCreate={() => setView('create')} onIngest={() => setView('ingest')} />
+          ) : view === 'create' ? (
+            <CreateProject onBack={() => setView('library')} />
+          ) : (
+            <SourceIngestion onBack={() => setView('library')} />
+          )}
         </main>
       </div>
     </div>

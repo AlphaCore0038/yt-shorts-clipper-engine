@@ -53,6 +53,7 @@ fn main() {
                 .block_on(init_database(&db_path))
                 .expect("failed to initialize database");
             app_handle.manage(pool);
+            app_handle.manage(app_handle.clone());
 
             Ok(())
         })
@@ -60,6 +61,9 @@ fn main() {
             create_project,
             list_projects,
             open_project,
+            clipper_lib::commands::probe_media,
+            clipper_lib::commands::validate_media,
+            clipper_lib::commands::associate_source,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

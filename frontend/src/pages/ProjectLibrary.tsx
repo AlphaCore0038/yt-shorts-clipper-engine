@@ -12,7 +12,7 @@ interface ProjectSummary {
   rights_confirmed: boolean;
 }
 
-export function ProjectLibrary({ onCreate }: { onCreate: () => void }) {
+export function ProjectLibrary({ onCreate, onIngest }: { onCreate: () => void; onIngest: () => void }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -67,8 +67,16 @@ export function ProjectLibrary({ onCreate }: { onCreate: () => void }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold">Project Library</h2>
-        <p className="text-text-muted">{projects.length} project{projects.length !== 1 ? 's' : ''}</p>
+        <div>
+          <h2 className="text-lg font-semibold">Project Library</h2>
+          <p className="text-text-muted">{projects.length} project{projects.length !== 1 ? 's' : ''}</p>
+        </div>
+        <button
+          onClick={onIngest}
+          className="px-4 py-2 bg-bg-panel border border-border-subtle rounded-lg text-sm font-medium hover:bg-elevated transition-colors"
+        >
+          Ingest Media
+        </button>
       </div>
       <div className="grid gap-4">
         {projects.map((project) => {

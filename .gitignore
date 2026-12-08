@@ -14,7 +14,6 @@ oauth/
 *.sqlite
 *.sqlite3
 source-media/
-media/
 **/*.mp4
 **/*.mkv
 **/*.mov

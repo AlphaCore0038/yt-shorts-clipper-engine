@@ -1,4 +1,3 @@
-use crate::DbPool;
 use crate::job::JobService;
 use crate::job::JobType;
 use crate::job::models::JobSummary;
@@ -49,29 +48,25 @@ pub struct RetryJobResult {
 
 /// List jobs.
 #[tauri::command]
-pub async fn list_jobs(pool: State<'_, DbPool>) -> Result<Vec<JobSummary>, String> {
-    let service = JobService::new(pool.inner().clone());
+pub async fn list_jobs(service: State<'_, JobService>) -> Result<Vec<JobSummary>, String> {
     service.list().await
 }
 
 /// Get a job by ID.
 #[tauri::command]
 pub async fn get_job(
-    pool: State<'_, DbPool>,
+    service: State<'_, JobService>,
     id: String,
 ) -> Result<Option<crate::job::models::Job>, String> {
-    let service = JobService::new(pool.inner().clone());
     service.get(&id).await
 }
 
 /// Create a job.
 #[tauri::command]
 pub async fn create_job(
-    pool: State<'_, DbPool>,
+    service: State<'_, JobService>,
     input: CreateJobInput,
 ) -> Result<CreateJobResult, String> {
-    let service = JobService::new(pool.inner().clone());
-
     let job_type = JobType::from_str(&input.job_type).unwrap_or(JobType::Other(input.job_type));
 
     let job_input = crate::job::models::JobInput {
@@ -92,10 +87,9 @@ pub async fn create_job(
 /// Cancel a job.
 #[tauri::command]
 pub async fn cancel_job(
-    pool: State<'_, DbPool>,
+    service: State<'_, JobService>,
     input: CancelJobInput,
 ) -> Result<CancelJobResult, String> {
-    let service = JobService::new(pool.inner().clone());
     service.cancel(&input.job_id).await?;
 
     Ok(CancelJobResult {
@@ -107,10 +101,9 @@ pub async fn cancel_job(
 /// Retry a failed job.
 #[tauri::command]
 pub async fn retry_job(
-    pool: State<'_, DbPool>,
+    service: State<'_, JobService>,
     input: RetryJobInput,
 ) -> Result<RetryJobResult, String> {
-    let service = JobService::new(pool.inner().clone());
     service.retry(&input.job_id).await?;
 
     Ok(RetryJobResult {

@@ -30,6 +30,7 @@ impl JobWorker {
         handler_registry: Arc<Mutex<HandlerRegistry>>,
         resource_limits: crate::resource::limits::ResourceLimits,
         resource_snapshot: ResourceSnapshot,
+        active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     ) -> Self {
         Self {
             pool,
@@ -38,7 +39,7 @@ impl JobWorker {
             resource_snapshot,
             running_gpu_tasks: Arc::new(Mutex::new(0)),
             running_cpu_tasks: Arc::new(Mutex::new(0)),
-            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+            active_tokens,
         }
     }
 
@@ -482,6 +483,7 @@ mod tests {
             make_registry(),
             crate::resource::limits::ResourceLimits::default(),
             resource_snapshot(),
+            Arc::new(Mutex::new(HashMap::new())),
         );
         worker.recover().await.unwrap();
 
@@ -507,7 +509,13 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let pool = test_pool().await;
-            let worker = JobWorker::new(pool, make_registry(), limits, snapshot);
+            let worker = JobWorker::new(
+                pool,
+                make_registry(),
+                limits,
+                snapshot,
+                Arc::new(Mutex::new(HashMap::new())),
+            );
             // 1 running GPU task â†’ cannot dispatch another GPU job.
             *worker.running_gpu_tasks.lock().await = 1;
             assert!(!worker.can_dispatch(true).await);

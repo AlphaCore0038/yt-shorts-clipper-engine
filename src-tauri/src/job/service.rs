@@ -3,6 +3,10 @@ use crate::job::models::{Job, JobInput, JobStatus, JobSummary};
 use crate::job::repository::JobRepository;
 use chrono::Utc;
 use serde_json;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 /// Service layer for job business logic.
 ///
@@ -10,11 +14,31 @@ use serde_json;
 /// (completed, failed, cancelled) are never overwritten.
 pub struct JobService {
     pool: DbPool,
+    active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
 impl JobService {
+    /// Create a new job service with an empty (unshared) token map.
+    /// Suitable for tests and stand-alone use where cancellation tokens
+    /// are managed externally.
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Create a new job service that shares `active_tokens` with a
+    /// `JobWorker`, so that `cancel()` can cancel a running handler's
+    /// `CancellationToken` immediately.
+    pub fn new_with_tokens(
+        pool: DbPool,
+        active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    ) -> Self {
+        Self {
+            pool,
+            active_tokens,
+        }
     }
 
     /// Create a new job.
@@ -81,6 +105,12 @@ impl JobService {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
+
+                // Cancel the token so the running handler observes cancellation.
+                let tokens = self.active_tokens.lock().await;
+                if let Some(token) = tokens.get(id) {
+                    token.cancel();
+                }
             }
             "completed" | "failed" | "cancelled" => {
                 // Terminal states: no-op.

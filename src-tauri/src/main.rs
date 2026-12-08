@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -77,7 +78,8 @@ fn main() {
                 .expect("failed to initialize database");
 
             // 4. Initialize the job service.
-            let job_service = JobService::new(pool.clone());
+            let active_tokens = Arc::new(Mutex::new(HashMap::new()));
+            let job_service = JobService::new_with_tokens(pool.clone(), active_tokens.clone());
             app_handle.manage(job_service);
 
             // 5. Initialize the handler registry and job worker.
@@ -89,6 +91,7 @@ fn main() {
                 handler_registry.clone(),
                 resource_limits,
                 resource_snapshot,
+                active_tokens,
             );
 
             // Start the worker in a background task.

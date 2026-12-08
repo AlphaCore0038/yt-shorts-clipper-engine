@@ -1,8 +1,12 @@
 pub mod commands;
 pub mod db;
+pub mod job;
 pub mod media;
+pub mod resource;
+pub mod single_instance;
 
 pub use db::models::project::Project;
 pub use db::{DbPool, init_database};
+pub use job::{Job, JobError, JobInput, JobResult, JobService, JobStatus, JobSummary, JobType};
 pub use media::probe::{ProbeResult, probe};
 pub use media::validator::{ValidationResult, validate};

@@ -1,6 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
 use clipper_lib::db::init_database;
+use clipper_lib::job::HandlerRegistry;
+use clipper_lib::job::service::JobService;
+use clipper_lib::job::worker::JobWorker;
+use clipper_lib::resource::detector::ResourceDetector;
+use clipper_lib::resource::limits::ResourceLimits;
+use clipper_lib::single_instance::SingleInstanceGuard;
 use tauri::Manager;
 
 #[tauri::command]
@@ -39,12 +49,25 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_handle = app.handle();
-            let db_path = app_handle
+
+            // 1. Acquire single-instance lock before anything else.
+            let app_data_dir = app_handle
                 .path()
                 .app_data_dir()
-                .expect("failed to resolve app data dir")
-                .join("clipper.db");
+                .expect("failed to resolve app data dir");
+            let lock_path = app_data_dir.join("clipper.lock");
+            let _guard = SingleInstanceGuard::acquire(&lock_path).map_err(|e| {
+                tauri::Error::from(io::Error::other(format!(
+                    "failed to acquire single-instance lock: {e}"
+                )))
+            })?;
 
+            // 2. Detect system resources.
+            let resource_snapshot = ResourceDetector::detect();
+            let resource_limits = ResourceLimits::default();
+
+            // 3. Initialize the database.
+            let db_path = app_data_dir.join("clipper.db");
             let parent = db_path.parent().expect("failed to get parent dir");
             std::fs::create_dir_all(parent).expect("failed to create app data dir");
 
@@ -52,8 +75,31 @@ fn main() {
             let pool = rt
                 .block_on(init_database(&db_path))
                 .expect("failed to initialize database");
-            app_handle.manage(pool);
+
+            // 4. Initialize the job service.
+            let job_service = JobService::new(pool.clone());
+            app_handle.manage(job_service);
+
+            // 5. Initialize the handler registry and job worker.
+            let handler_registry = Arc::new(Mutex::new(HandlerRegistry::new()));
+            app_handle.manage(handler_registry.clone());
+
+            let worker = JobWorker::new(
+                pool.clone(),
+                handler_registry.clone(),
+                resource_limits,
+                resource_snapshot,
+            );
+
+            // Start the worker in a background task.
+            tokio::spawn(async move {
+                if let Err(e) = worker.run().await {
+                    tracing::error!("Job worker error: {e}");
+                }
+            });
+
             app_handle.manage(app_handle.clone());
+            app_handle.manage(pool);
 
             Ok(())
         })
@@ -64,6 +110,11 @@ fn main() {
             clipper_lib::commands::probe_media,
             clipper_lib::commands::validate_media,
             clipper_lib::commands::associate_source,
+            clipper_lib::commands::list_jobs,
+            clipper_lib::commands::get_job,
+            clipper_lib::commands::create_job,
+            clipper_lib::commands::cancel_job,
+            clipper_lib::commands::retry_job,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

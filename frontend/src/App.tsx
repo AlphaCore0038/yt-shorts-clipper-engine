@@ -3,11 +3,14 @@ import { Sidebar } from './components/Sidebar';
 import { ProjectLibrary } from './pages/ProjectLibrary';
 import { CreateProject } from './pages/CreateProject';
 import { SourceIngestion } from './pages/SourceIngestion';
+import { JobQueue } from './pages/JobQueue';
+import { JobDetail } from './pages/JobDetail';
 
-type View = 'library' | 'create' | 'ingest';
+type View = 'library' | 'create' | 'ingest' | 'queue' | 'job-detail';
 
 export default function App() {
   const [view, setView] = useState<View>('library');
+  const [jobId, setJobId] = useState<string | null>(null);
 
   return (
     <div className="flex h-screen overflow-hidden bg-bg-dark">
@@ -29,8 +32,15 @@ export default function App() {
             <ProjectLibrary onCreate={() => setView('create')} onIngest={() => setView('ingest')} />
           ) : view === 'create' ? (
             <CreateProject onBack={() => setView('library')} />
-          ) : (
+          ) : view === 'ingest' ? (
             <SourceIngestion onBack={() => setView('library')} />
+          ) : view === 'queue' ? (
+            <JobQueue onBack={() => setView('library')} onJobSelect={(id) => {
+              setJobId(id);
+              setView('job-detail');
+            }} />
+          ) : (
+            <JobDetail jobId={jobId || ''} onBack={() => setView('queue')} />
           )}
         </main>
       </div>

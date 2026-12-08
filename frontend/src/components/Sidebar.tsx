@@ -1,6 +1,6 @@
 import { Dispatch, SetStateAction } from 'react';
 
-type View = 'library' | 'create' | 'ingest';
+type View = 'library' | 'create' | 'ingest' | 'queue' | 'job-detail';
 
 export function Sidebar({ view, setView }: { view: View; setView: Dispatch<SetStateAction<View>> }) {
   const libraryClass = `w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${
@@ -15,6 +15,11 @@ export function Sidebar({ view, setView }: { view: View; setView: Dispatch<SetSt
   }`;
   const ingestClass = `w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${
     view === 'ingest'
+      ? 'bg-accent-purple/10 text-accent-purple border border-accent-purple/30'
+      : 'text-text-secondary hover:text-text-primary hover:bg-elevated'
+  }`;
+  const queueClass = `w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${
+    view === 'queue'
       ? 'bg-accent-purple/10 text-accent-purple border border-accent-purple/30'
       : 'text-text-secondary hover:text-text-primary hover:bg-elevated'
   }`;
@@ -48,6 +53,13 @@ export function Sidebar({ view, setView }: { view: View; setView: Dispatch<SetSt
         >
           <span className="w-5 h-5">📥</span>
           Ingest Media
+        </button>
+        <button
+          onClick={() => setView('queue')}
+          className={queueClass}
+        >
+          <span className="w-5 h-5">⚙</span>
+          Processing Queue
         </button>
       </nav>
       <div className="p-4 border-t border-border-subtle">

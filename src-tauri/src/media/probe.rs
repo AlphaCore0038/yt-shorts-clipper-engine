@@ -98,12 +98,11 @@ pub fn probe<P: AsRef<Path>>(path: P) -> Result<ProbeResult, String> {
             .and_then(|s| s.get("r_frame_rate").and_then(|fr| fr.as_str()))
             .and_then(|fr| {
                 let parts: Vec<&str> = fr.split('/').collect();
-                if parts.len() == 2 {
-                    if let (Ok(num), Ok(den)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                        if den > 0.0 {
-                            return Some(num / den);
-                        }
-                    }
+                if parts.len() == 2
+                    && let (Ok(num), Ok(den)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+                    && den > 0.0
+                {
+                    return Some(num / den);
                 }
                 None
             })
@@ -120,8 +119,8 @@ pub fn probe<P: AsRef<Path>>(path: P) -> Result<ProbeResult, String> {
         fps,
         has_video,
         has_audio,
-        video_codec: video_stream.and_then(|s| Some(s.codec_name.clone())),
-        audio_codec: audio_stream.and_then(|s| Some(s.codec_name.clone())),
+        video_codec: video_stream.map(|s| s.codec_name.clone()),
+        audio_codec: audio_stream.map(|s| s.codec_name.clone()),
         format,
         streams,
     })

@@ -4,6 +4,7 @@ pub mod job;
 pub mod media;
 pub mod resource;
 pub mod single_instance;
+pub mod transcription;
 
 pub use db::models::project::Project;
 pub use db::{DbPool, init_database};

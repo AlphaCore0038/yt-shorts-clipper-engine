@@ -6,12 +6,14 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use clipper_lib::db::init_database;
+use clipper_lib::diarisation::handler::register_handlers as register_diarisation_handlers;
 use clipper_lib::job::HandlerRegistry;
 use clipper_lib::job::service::JobService;
-use clipper_lib::job::worker::JobWorker;
+use clipper_lib::job::worker::{JobWorker, ResourcePool};
 use clipper_lib::resource::detector::ResourceDetector;
 use clipper_lib::resource::limits::ResourceLimits;
 use clipper_lib::single_instance::SingleInstanceGuard;
+use clipper_lib::transcription::handler::register_handlers;
 use tauri::Manager;
 
 #[tauri::command]
@@ -82,8 +84,16 @@ fn main() {
             let job_service = JobService::new_with_tokens(pool.clone(), active_tokens.clone());
             app_handle.manage(job_service);
 
-            // 5. Initialize the handler registry and job worker.
-            let handler_registry = Arc::new(Mutex::new(HandlerRegistry::new()));
+            // 5. Create resource pool and register transcription handlers
+            //    synchronously before wrapping in a shared mutex.
+            let resource_pool = ResourcePool::new(
+                resource_limits.max_concurrent_gpu_tasks,
+                resource_limits.max_concurrent_cpu_tasks,
+            );
+            let mut registry = HandlerRegistry::new();
+            register_handlers(&mut registry, pool.clone());
+            register_diarisation_handlers(&mut registry, pool.clone());
+            let handler_registry = Arc::new(Mutex::new(registry));
             app_handle.manage(handler_registry.clone());
 
             let worker = JobWorker::new(
@@ -91,6 +101,7 @@ fn main() {
                 handler_registry.clone(),
                 resource_limits,
                 resource_snapshot,
+                resource_pool,
                 active_tokens,
             );
 

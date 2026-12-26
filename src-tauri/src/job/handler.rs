@@ -2,6 +2,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::job::models::{Job, JobError, JobResult};
+use crate::job::worker::ResourceLease;
 
 /// Trait for job handlers. Each job type (e.g., transcription, rendering)
 /// has a handler that performs the actual work.
@@ -15,7 +16,12 @@ pub trait JobHandler: Send + Sync {
     fn job_type(&self) -> &str;
 
     /// Execute the job. Returns the result on success or an error on failure.
-    async fn run(&self, job: &Job, token: CancellationToken) -> Result<JobResult, JobError>;
+    async fn run(
+        &self,
+        job: &Job,
+        token: CancellationToken,
+        lease: ResourceLease,
+    ) -> Result<JobResult, JobError>;
 }
 
 /// Registry of job handlers. Maps job types to their handlers.
@@ -65,7 +71,12 @@ pub mod test_handlers {
             "test"
         }
 
-        async fn run(&self, _job: &Job, _token: CancellationToken) -> Result<JobResult, JobError> {
+        async fn run(
+            &self,
+            _job: &Job,
+            _token: CancellationToken,
+            _lease: ResourceLease,
+        ) -> Result<JobResult, JobError> {
             Ok(JobResult {
                 status: "success".to_string(),
                 payload: Some(serde_json::json!({"handled": true})),
@@ -82,7 +93,12 @@ pub mod test_handlers {
             "slow"
         }
 
-        async fn run(&self, _job: &Job, token: CancellationToken) -> Result<JobResult, JobError> {
+        async fn run(
+            &self,
+            _job: &Job,
+            token: CancellationToken,
+            _lease: ResourceLease,
+        ) -> Result<JobResult, JobError> {
             for _ in 0..10 {
                 if token.is_cancelled() {
                     return Err(JobError {
@@ -108,7 +124,12 @@ pub mod test_handlers {
             "failing"
         }
 
-        async fn run(&self, _job: &Job, _token: CancellationToken) -> Result<JobResult, JobError> {
+        async fn run(
+            &self,
+            _job: &Job,
+            _token: CancellationToken,
+            _lease: ResourceLease,
+        ) -> Result<JobResult, JobError> {
             Err(JobError {
                 code: "test_error".to_string(),
                 message: "handler failed as expected".to_string(),

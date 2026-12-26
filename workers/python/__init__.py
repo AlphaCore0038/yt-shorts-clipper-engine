@@ -1,0 +1,1 @@
+"""Clipper transcription worker package."""

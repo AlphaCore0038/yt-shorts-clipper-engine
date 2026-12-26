@@ -19,10 +19,15 @@ pub enum IpcMessage {
 pub enum IpcRequest {
     /// Connectivity check.
     Echo(EchoRequest),
-    /// Transcribe an audio file (future slice).
+    /// Transcribe an audio file.
     Transcribe(TranscribeRequest),
-    /// Cancel an in-progress transcription (future slice).
+    /// Cancel an in-progress transcription.
     Cancel(CancelRequest),
+    /// Diarise an audio file (speaker segmentation).
+    Diarise(DiariseRequest),
+    /// Execution mode change request — sent by the Python worker to request a
+    /// switch from GPU to CPU inference.
+    ExecutionModeChange(ExecutionModeChangeRequest),
 }
 
 /// Responses that the Python worker sends back to Rust.
@@ -37,6 +42,15 @@ pub enum IpcResponse {
     Result(TranscribeResult),
     /// Worker error.
     Error(WorkerError),
+    /// Response to an ExecutionModeChange request.
+    ExecutionModeChanged {
+        job_id: String,
+        request_id: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// Diarisation result — speaker segments aligned to audio timeline.
+    DiariseResult(DiariseResult),
 }
 
 /// Echo request payload.
@@ -52,18 +66,29 @@ pub struct EchoResponse {
     pub echoed: bool,
 }
 
-/// Transcribe request payload (future slice).
+/// Transcribe request payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeRequest {
     pub job_id: String,
     pub audio_path: String,
     pub language: Option<String>,
+    pub model: Option<String>,
+    pub execution_mode: String,
 }
 
-/// Cancel request payload (future slice).
+/// Cancel request payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelRequest {
     pub job_id: String,
+}
+
+/// Execution mode change request — sent by the Python worker to request a
+/// switch from GPU to CPU inference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionModeChangeRequest {
+    pub job_id: String,
+    pub request_id: u64,
+    pub requested_mode: String,
 }
 
 /// Progress event payload.
@@ -79,6 +104,69 @@ pub struct ProgressEvent {
 pub struct TranscribeResult {
     pub job_id: String,
     pub status: String,
+    pub execution_mode: String,
+    pub language: String,
+    pub language_probability: f32,
+    pub duration: f64,
+    pub segments: Vec<Segment>,
+}
+
+/// A single transcription segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Segment {
+    pub id: u32,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+/// A single word-level timestamp entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Word {
+    pub start: f64,
+    pub end: f64,
+    pub word: String,
+    pub probability: Option<f32>,
+}
+
+/// A single speaker segment produced by diarisation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerSegment {
+    pub id: u32,
+    pub start: f64,
+    pub end: f64,
+    pub speaker_id: String,
+    pub confidence: Option<f32>,
+}
+
+/// Diarisation request — sent by Rust to the Python worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiariseRequest {
+    pub job_id: String,
+    pub audio_path: String,
+    pub execution_mode: String,
+    pub word_timestamps: Vec<WordTimestampInput>,
+}
+
+/// A word timestamp as input to diarisation (from transcription result).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordTimestampInput {
+    pub segment_index: u32,
+    pub word_index: u32,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Diarisation result — speaker segments returned by the Python worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiariseResult {
+    pub job_id: String,
+    pub status: String,
+    pub execution_mode: String,
+    pub segments: Vec<SpeakerSegment>,
+    pub exclusive_segments: Vec<SpeakerSegment>,
+    pub num_speakers_detected: u32,
 }
 
 /// Worker error payload.
@@ -170,9 +258,24 @@ mod tests {
                 job_id: "job-1".to_string(),
                 audio_path: "/tmp/audio.wav".to_string(),
                 language: Some("en".to_string()),
+                model: None,
+                execution_mode: "gpu".to_string(),
             })),
             IpcMessage::Request(IpcRequest::Cancel(CancelRequest {
                 job_id: "job-1".to_string(),
+            })),
+            IpcMessage::Request(IpcRequest::ExecutionModeChange(
+                ExecutionModeChangeRequest {
+                    job_id: "job-1".to_string(),
+                    request_id: 1,
+                    requested_mode: "cpu".to_string(),
+                },
+            )),
+            IpcMessage::Request(IpcRequest::Diarise(DiariseRequest {
+                job_id: "job-1".to_string(),
+                audio_path: "/tmp/audio.wav".to_string(),
+                execution_mode: "gpu".to_string(),
+                word_timestamps: vec![],
             })),
         ];
 
@@ -198,10 +301,29 @@ mod tests {
             IpcMessage::Response(IpcResponse::Result(TranscribeResult {
                 job_id: "job-1".to_string(),
                 status: "completed".to_string(),
+                execution_mode: "gpu".to_string(),
+                language: "en".to_string(),
+                language_probability: 0.99,
+                duration: 10.0,
+                segments: vec![],
             })),
             IpcMessage::Response(IpcResponse::Error(WorkerError {
                 code: "e".to_string(),
                 message: "m".to_string(),
+            })),
+            IpcMessage::Response(IpcResponse::ExecutionModeChanged {
+                job_id: "job-1".to_string(),
+                request_id: 1,
+                accepted: true,
+                error: None,
+            }),
+            IpcMessage::Response(IpcResponse::DiariseResult(DiariseResult {
+                job_id: "job-1".to_string(),
+                status: "completed".to_string(),
+                execution_mode: "cpu".to_string(),
+                segments: vec![],
+                exclusive_segments: vec![],
+                num_speakers_detected: 2,
             })),
         ];
 

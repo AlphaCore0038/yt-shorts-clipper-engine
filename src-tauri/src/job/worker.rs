@@ -19,8 +19,7 @@ pub struct JobWorker {
     handler_registry: Arc<Mutex<HandlerRegistry>>,
     resource_limits: crate::resource::limits::ResourceLimits,
     resource_snapshot: ResourceSnapshot,
-    running_gpu_tasks: Arc<Mutex<usize>>,
-    running_cpu_tasks: Arc<Mutex<usize>>,
+    lease_pool: ResourcePool,
     active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
@@ -30,6 +29,7 @@ impl JobWorker {
         handler_registry: Arc<Mutex<HandlerRegistry>>,
         resource_limits: crate::resource::limits::ResourceLimits,
         resource_snapshot: ResourceSnapshot,
+        lease_pool: ResourcePool,
         active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     ) -> Self {
         Self {
@@ -37,8 +37,7 @@ impl JobWorker {
             handler_registry,
             resource_limits,
             resource_snapshot,
-            running_gpu_tasks: Arc::new(Mutex::new(0)),
-            running_cpu_tasks: Arc::new(Mutex::new(0)),
+            lease_pool,
             active_tokens,
         }
     }
@@ -80,53 +79,56 @@ impl JobWorker {
             let job_type = job.job_type.clone();
             let requires_gpu = self.job_requires_gpu(&job_type);
 
-            let can_dispatch = self.can_dispatch(requires_gpu).await;
+            // Reserve resources atomically before dispatching
+            let lease = if requires_gpu {
+                match self.lease_pool.reserve_gpu() {
+                    Ok(lease) => lease,
+                    Err(_) => {
+                        // Put the job back to queued
+                        sqlx::query(
+                            r#"UPDATE jobs SET status = 'queued', started_at = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'running'"#,
+                        )
+                        .bind(chrono::Utc::now().to_rfc3339())
+                        .bind(&job.id)
+                        .execute(&self.pool)
+                        .await
+                        .ok();
 
-            if !can_dispatch {
-                // Put the job back to queued
-                sqlx::query(
-                    r#"UPDATE jobs SET status = 'queued', started_at = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'running'"#,
-                )
-                .bind(chrono::Utc::now().to_rfc3339())
-                .bind(&job.id)
-                .execute(&self.pool)
-                .await
-                .ok();
-
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-
-            // Increment the appropriate counter
-            if requires_gpu {
-                let mut gpu_tasks = self.running_gpu_tasks.lock().await;
-                *gpu_tasks += 1;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
             } else {
-                let mut cpu_tasks = self.running_cpu_tasks.lock().await;
-                *cpu_tasks += 1;
-            }
+                match self.lease_pool.reserve_cpu() {
+                    Ok(lease) => lease,
+                    Err(_) => {
+                        // Put the job back to queued
+                        sqlx::query(
+                            r#"UPDATE jobs SET status = 'queued', started_at = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'running'"#,
+                        )
+                        .bind(chrono::Utc::now().to_rfc3339())
+                        .bind(&job.id)
+                        .execute(&self.pool)
+                        .await
+                        .ok();
+
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
+            };
 
             // Clone handles for the spawned task
             let handler_registry = self.handler_registry.clone();
             let pool = self.pool.clone();
             let active_tokens = self.active_tokens.clone();
-            let running_gpu_tasks = self.running_gpu_tasks.clone();
-            let running_cpu_tasks = self.running_cpu_tasks.clone();
-            let requires_gpu_flag = requires_gpu;
             let job_id = job.id.clone();
             let job_type_clone = job_type.clone();
+            let lease = lease.clone();
 
             tokio::spawn(async move {
-                let result = JobWorker::run_job(handler_registry, pool, job, active_tokens).await;
-
-                // Decrement the appropriate counter
-                if requires_gpu_flag {
-                    let mut gpu_tasks = running_gpu_tasks.lock().await;
-                    *gpu_tasks = gpu_tasks.saturating_sub(1);
-                } else {
-                    let mut cpu_tasks = running_cpu_tasks.lock().await;
-                    *cpu_tasks = cpu_tasks.saturating_sub(1);
-                }
+                let result =
+                    JobWorker::run_job(handler_registry, pool, job, active_tokens, lease).await;
 
                 // Log the result
                 match result {
@@ -180,6 +182,7 @@ impl JobWorker {
         pool: crate::DbPool,
         job: crate::job::models::Job,
         active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+        lease: ResourceLease,
     ) -> Result<(), String> {
         let job_id = job.id.clone();
         let job_type = job.job_type.clone();
@@ -217,7 +220,7 @@ impl JobWorker {
         }
 
         // Run the handler
-        let result = handler.run(&job, token_clone).await;
+        let result = handler.run(&job, token_clone, lease.clone()).await;
 
         // Remove the token from the map
         {
@@ -251,19 +254,265 @@ impl JobWorker {
             "transcription" | "diarization" | "detection" | "rendering"
         )
     }
+}
 
-    /// Check if a job can be dispatched given current resource usage.
-    async fn can_dispatch(&self, requires_gpu: bool) -> bool {
-        if requires_gpu {
-            let gpu_tasks = self.running_gpu_tasks.lock().await;
-            *gpu_tasks < self.resource_limits.max_concurrent_gpu_tasks
-                && self
-                    .resource_limits
-                    .can_schedule_gpu(&self.resource_snapshot)
-        } else {
-            let cpu_tasks = self.running_cpu_tasks.lock().await;
-            *cpu_tasks < self.resource_limits.max_concurrent_cpu_tasks
+/// Mode of a resource reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationMode {
+    Gpu,
+    Cpu,
+}
+
+impl std::fmt::Display for ReservationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReservationMode::Gpu => write!(f, "gpu"),
+            ReservationMode::Cpu => write!(f, "cpu"),
         }
+    }
+}
+
+/// Guard that owns a resource reservation. Dropping the guard releases the
+/// reservation back to the pool. No hardcoded panics — underflow conditions
+/// are returned as errors from [`release`] and ignored during drop.
+#[derive(Debug)]
+pub struct LeaseGuard {
+    pub pool: Arc<std::sync::Mutex<ResourcePoolInner>>,
+    pub reservation_id: u64,
+    pub released: std::sync::atomic::AtomicBool,
+}
+
+impl LeaseGuard {
+    /// Release this reservation explicitly. Returns Ok if the reservation was
+    /// found and released, Err if it was already released, not found, or if
+    /// the counter underflows (an accounting inconsistency).
+    ///
+    /// On error the pool accounting state is left unchanged — counter
+    /// validity is checked before the reservation is removed.
+    pub fn release(&self) -> Result<(), String> {
+        if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("lease already released".to_string());
+        }
+        let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = match inner.reservations.get(&self.reservation_id) {
+            Some(mode) => *mode,
+            None => return Err(format!("reservation {} not found", self.reservation_id)),
+        };
+        // Validate counter validity BEFORE mutating any state.
+        match mode {
+            ReservationMode::Gpu => {
+                if inner.gpu_tasks == 0 {
+                    return Err(format!(
+                        "GPU counter underflow for reservation {}",
+                        self.reservation_id
+                    ));
+                }
+            }
+            ReservationMode::Cpu => {
+                if inner.cpu_tasks == 0 {
+                    return Err(format!(
+                        "CPU counter underflow for reservation {}",
+                        self.reservation_id
+                    ));
+                }
+            }
+        }
+        // Now mutate: mark released, remove reservation, decrement counter.
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        inner.reservations.remove(&self.reservation_id);
+        match mode {
+            ReservationMode::Gpu => {
+                inner.gpu_tasks -= 1;
+            }
+            ReservationMode::Cpu => {
+                inner.cpu_tasks -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Transfer this reservation from GPU to CPU mode.
+    ///
+    /// Returns an error if the lease is released, the reservation is missing
+    /// or not GPU-mode, CPU capacity is full, or the GPU counter underflows.
+    pub fn transfer_gpu_to_cpu(&self) -> Result<(), String> {
+        if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("lease already released".to_string());
+        }
+        let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = match inner.reservations.get(&self.reservation_id) {
+            Some(mode) => *mode,
+            None => return Err(format!("reservation {} not found", self.reservation_id)),
+        };
+        if mode != ReservationMode::Gpu {
+            return Err(format!("reservation {} is not GPU", self.reservation_id));
+        }
+        if inner.cpu_tasks >= inner.max_cpu {
+            return Err(format!(
+                "CPU capacity full: {} of {}",
+                inner.cpu_tasks, inner.max_cpu
+            ));
+        }
+        inner.cpu_tasks += 1;
+        inner.gpu_tasks = inner.gpu_tasks.checked_sub(1).ok_or_else(|| {
+            format!(
+                "GPU counter underflow during GPU->CPU transfer for reservation {}",
+                self.reservation_id
+            )
+        })?;
+        inner
+            .reservations
+            .insert(self.reservation_id, ReservationMode::Cpu);
+        Ok(())
+    }
+
+    /// Returns the current reservation mode.
+    pub fn mode(&self) -> ReservationMode {
+        let inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .reservations
+            .get(&self.reservation_id)
+            .copied()
+            .unwrap_or(ReservationMode::Cpu)
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        // Best-effort release; never panic during drop. Accounting
+        // inconsistencies are silently ignored here since we cannot report
+        // errors from a destructor.
+        let _ = self.release();
+    }
+}
+
+/// ResourcePool tracks GPU/CPU reservations across the application.
+/// It is shared between JobWorker (dispatcher) and JobHandlers (executors).
+#[derive(Debug)]
+pub struct ResourcePoolInner {
+    pub gpu_tasks: usize,
+    pub cpu_tasks: usize,
+    pub max_gpu: usize,
+    pub max_cpu: usize,
+    pub reservations: HashMap<u64, ReservationMode>,
+    pub next_reservation_id: u64,
+}
+
+pub struct ResourcePool {
+    inner: Arc<std::sync::Mutex<ResourcePoolInner>>,
+}
+
+impl Clone for ResourcePool {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl ResourcePool {
+    pub fn new(max_gpu: usize, max_cpu: usize) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(ResourcePoolInner {
+                gpu_tasks: 0,
+                cpu_tasks: 0,
+                max_gpu,
+                max_cpu,
+                reservations: HashMap::new(),
+                next_reservation_id: 0,
+            })),
+        }
+    }
+
+    pub fn reserve_gpu(&self) -> Result<ResourceLease, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.gpu_tasks >= inner.max_gpu {
+            return Err(format!(
+                "GPU capacity full: {} of {}",
+                inner.gpu_tasks, inner.max_gpu
+            ));
+        }
+        let id = inner.next_reservation_id;
+        inner.next_reservation_id = id
+            .checked_add(1)
+            .ok_or_else(|| "Reservation ID overflow".to_string())?;
+        inner.gpu_tasks += 1;
+        inner.reservations.insert(id, ReservationMode::Gpu);
+        Ok(ResourceLease {
+            inner: Arc::new(LeaseGuard {
+                pool: Arc::clone(&self.inner),
+                reservation_id: id,
+                released: std::sync::atomic::AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub fn reserve_cpu(&self) -> Result<ResourceLease, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.cpu_tasks >= inner.max_cpu {
+            return Err(format!(
+                "CPU capacity full: {} of {}",
+                inner.cpu_tasks, inner.max_cpu
+            ));
+        }
+        let id = inner
+            .next_reservation_id
+            .checked_add(1)
+            .ok_or_else(|| "Reservation ID overflow".to_string())?;
+        inner.next_reservation_id = id;
+        inner.cpu_tasks += 1;
+        inner.reservations.insert(id, ReservationMode::Cpu);
+        Ok(ResourceLease {
+            inner: Arc::new(LeaseGuard {
+                pool: Arc::clone(&self.inner),
+                reservation_id: id,
+                released: std::sync::atomic::AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub fn transfer_gpu_to_cpu(&self, reservation_id: u64) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = match inner.reservations.get(&reservation_id) {
+            Some(mode) => *mode,
+            None => return Err(format!("Reservation {} not found", reservation_id)),
+        };
+        if mode != ReservationMode::Gpu {
+            return Err(format!("Reservation {} is not GPU", reservation_id));
+        }
+        if inner.cpu_tasks >= inner.max_cpu {
+            return Err(format!(
+                "CPU capacity full: {} of {}",
+                inner.cpu_tasks, inner.max_cpu
+            ));
+        }
+        inner.cpu_tasks += 1;
+        inner.gpu_tasks = inner
+            .gpu_tasks
+            .checked_sub(1)
+            .ok_or_else(|| format!("GPU counter underflow for reservation {}", reservation_id))?;
+        inner
+            .reservations
+            .insert(reservation_id, ReservationMode::Cpu);
+        Ok(())
+    }
+}
+
+/// A handle to a reserved resource (GPU or CPU slot).
+#[derive(Debug, Clone)]
+pub struct ResourceLease {
+    inner: Arc<LeaseGuard>,
+}
+
+impl ResourceLease {
+    pub fn transfer_gpu_to_cpu(&self) -> Result<(), String> {
+        self.inner.transfer_gpu_to_cpu()
+    }
+
+    /// Returns the current reservation mode.
+    pub fn mode(&self) -> ReservationMode {
+        self.inner.mode()
     }
 }
 
@@ -272,6 +521,7 @@ mod tests {
     use super::*;
     use crate::job::handler::test_handlers::{FailingHandler, SlowHandler, TestHandler};
     use crate::job::models::{JobInput, JobType};
+    use crate::transcription::worker::TranscriptionWorker;
 
     async fn test_pool() -> crate::DbPool {
         let tmp = std::env::temp_dir().join(format!("clipper_worker_{}.db", uuid::Uuid::new_v4()));
@@ -331,7 +581,9 @@ mod tests {
 
         // Run it through the dispatch path.
         let tokens = Arc::new(Mutex::new(HashMap::new()));
-        JobWorker::run_job(registry, pool.clone(), claimed, tokens)
+        let lease_pool = ResourcePool::new(0, 1);
+        let lease = lease_pool.reserve_cpu().unwrap();
+        JobWorker::run_job(registry, pool.clone(), claimed, tokens, lease)
             .await
             .unwrap();
 
@@ -357,7 +609,9 @@ mod tests {
         assert_eq!(claimed.id, job.id);
 
         let tokens = Arc::new(Mutex::new(HashMap::new()));
-        JobWorker::run_job(registry, pool.clone(), claimed, tokens)
+        let lease_pool = ResourcePool::new(0, 1);
+        let lease = lease_pool.reserve_cpu().unwrap();
+        JobWorker::run_job(registry, pool.clone(), claimed, tokens, lease)
             .await
             .unwrap();
 
@@ -393,10 +647,11 @@ mod tests {
         let tokens_c = tokens.clone();
         let job_id = claimed.id.clone();
 
-        let handle =
-            tokio::spawn(
-                async move { JobWorker::run_job(registry_c, pool_c, claimed, tokens_c).await },
-            );
+        let handle = tokio::spawn(async move {
+            let lease_pool = ResourcePool::new(0, 1);
+            let lease = lease_pool.reserve_cpu().unwrap();
+            JobWorker::run_job(registry_c, pool_c, claimed, tokens_c, lease).await
+        });
 
         // Give the handler time to start, then request cancellation.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -426,7 +681,9 @@ mod tests {
         let claimed = repo.claim_next().await.unwrap().unwrap();
 
         let tokens = Arc::new(Mutex::new(HashMap::new()));
-        JobWorker::run_job(registry, pool.clone(), claimed, tokens)
+        let lease_pool = ResourcePool::new(0, 1);
+        let lease = lease_pool.reserve_cpu().unwrap();
+        JobWorker::run_job(registry, pool.clone(), claimed, tokens, lease)
             .await
             .unwrap();
 
@@ -483,6 +740,7 @@ mod tests {
             make_registry(),
             crate::resource::limits::ResourceLimits::default(),
             resource_snapshot(),
+            ResourcePool::new(0, 1),
             Arc::new(Mutex::new(HashMap::new())),
         );
         worker.recover().await.unwrap();
@@ -495,32 +753,162 @@ mod tests {
     fn test_worker_skips_running_jobs_when_limit_reached() {
         // Verifies the scheduler gate: at max GPU concurrency the worker
         // must not dispatch another GPU job.
-        let limits = crate::resource::limits::ResourceLimits {
-            max_concurrent_gpu_tasks: 1,
-            ..Default::default()
-        };
-        let mut snapshot = resource_snapshot();
-        snapshot.gpu = Some(crate::resource::detector::GpuInfo {
-            name: "RTX 4050".to_string(),
-            vram_total_mb: 6144,
-            vram_used_mb: 1000,
-        });
+        let pool = ResourcePool::new(1, 1);
+        // Reserve the only GPU slot and hold it.
+        let _held = pool.reserve_gpu().unwrap();
+        // Cannot reserve another GPU slot.
+        assert!(pool.reserve_gpu().is_err());
+        // CPU slot is independent.
+        assert!(pool.reserve_cpu().is_ok());
+    }
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let pool = test_pool().await;
-            let worker = JobWorker::new(
-                pool,
-                make_registry(),
-                limits,
-                snapshot,
-                Arc::new(Mutex::new(HashMap::new())),
+    /// Check if a usable Python interpreter is available on PATH.
+    fn python_available() -> bool {
+        for cmd in ["python3", "python"] {
+            if let Ok(output) = std::process::Command::new(cmd).arg("--version").output() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if output.status.success()
+                    && (stdout.starts_with("Python ") || stderr.starts_with("Python "))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn test_worker_spawn_and_close() {
+        if !python_available() {
+            eprintln!("skipping test_worker_spawn_and_close: python3/python not found on PATH");
+            return;
+        }
+        let mut worker = TranscriptionWorker::spawn()
+            .await
+            .expect("worker should spawn");
+        worker.close().await.expect("worker should close cleanly");
+    }
+
+    #[tokio::test]
+    async fn test_worker_spawn_and_terminate() {
+        if !python_available() {
+            eprintln!("skipping test_worker_spawn_and_terminate: python3/python not found on PATH");
+            return;
+        }
+        let mut worker = TranscriptionWorker::spawn()
+            .await
+            .expect("worker should spawn");
+        worker
+            .terminate_and_wait()
+            .await
+            .expect("worker should terminate cleanly");
+    }
+
+    #[tokio::test]
+    async fn test_worker_transcribe_returns_unknown_request() {
+        if !python_available() {
+            eprintln!(
+                "skipping test_worker_transcribe_returns_unknown_request: python3/python not found on PATH"
             );
-            // 1 running GPU task â†’ cannot dispatch another GPU job.
-            *worker.running_gpu_tasks.lock().await = 1;
-            assert!(!worker.can_dispatch(true).await);
-            // CPU tasks are independent of GPU limit.
-            assert!(worker.can_dispatch(false).await);
-        });
+            return;
+        }
+        use crate::transcription::ipc::*;
+        let mut worker = TranscriptionWorker::spawn()
+            .await
+            .expect("worker should spawn");
+
+        let response = worker
+            .send_transcribe_request_with_progress(
+                IpcRequest::Transcribe(TranscribeRequest {
+                    job_id: "test-job".to_string(),
+                    audio_path: "/tmp/nonexistent.wav".to_string(),
+                    language: None,
+                    model: None,
+                    execution_mode: "gpu".to_string(),
+                }),
+                Box::new(|_| Box::pin(async { Ok(()) })),
+            )
+            .await
+            .expect("send_transcribe_request_with_progress should return");
+
+        // The Python worker now handles Transcribe requests, so it attempts
+        // to transcribe the (nonexistent) file and returns a transcription
+        // error rather than "unknown_request".
+        match response {
+            IpcResponse::Error(err) => {
+                assert_eq!(err.code, "transcription_failed");
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+
+        worker.close().await.expect("worker should close cleanly");
+    }
+
+    #[test]
+    fn test_lease_release_decrements_counter() {
+        let pool = ResourcePool::new(1, 1);
+        let lease = pool.reserve_gpu().unwrap();
+        assert_eq!(lease.mode(), ReservationMode::Gpu);
+        assert!(pool.reserve_gpu().is_err()); // capacity full
+
+        lease.inner.release().unwrap();
+        assert_eq!(lease.mode(), ReservationMode::Cpu); // reservation removed, defaults to Cpu
+
+        // Capacity should be available again after release.
+        assert!(pool.reserve_gpu().is_ok());
+    }
+
+    #[test]
+    fn test_lease_release_underflow_leaves_state_unchanged() {
+        // Corrupt the pool by setting gpu_tasks to 0 while a reservation exists,
+        // simulating an accounting inconsistency.
+        let pool = ResourcePool::new(1, 1);
+        let lease = pool.reserve_gpu().unwrap();
+
+        // Directly corrupt the counter to 0 to force underflow on release.
+        {
+            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.gpu_tasks = 0;
+        }
+
+        // Release must fail AND leave state unchanged.
+        let result = lease.inner.release();
+        assert!(result.is_err());
+
+        // Reservation must still exist and counter must still be 0.
+        {
+            let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(inner.reservations.contains_key(&lease.inner.reservation_id));
+            assert_eq!(inner.gpu_tasks, 0);
+        }
+    }
+
+    #[test]
+    fn test_lease_double_release_returns_error() {
+        let pool = ResourcePool::new(1, 1);
+        let lease = pool.reserve_gpu().unwrap();
+
+        assert!(lease.inner.release().is_ok());
+        assert!(lease.inner.release().is_err()); // already released
+    }
+
+    #[test]
+    fn test_lease_release_nonexistent_reservation() {
+        let pool = ResourcePool::new(1, 1);
+        let lease = pool.reserve_gpu().unwrap();
+
+        // Manually remove the reservation to simulate it being gone.
+        {
+            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.reservations.remove(&lease.inner.reservation_id);
+        }
+
+        assert!(lease.inner.release().is_err());
+        // Counter must remain unchanged.
+        {
+            let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.gpu_tasks, 1);
+        }
     }
 }

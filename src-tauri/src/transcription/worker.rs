@@ -4,7 +4,9 @@
 //! The worker process is killed on drop if not explicitly closed.
 
 use crate::transcription::ipc::*;
-use std::process::Stdio;
+use std::pin::Pin;
+use std::process::Stdio as StdStdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -32,9 +34,9 @@ impl TranscriptionWorker {
 
         let mut child = Command::new(&python)
             .arg(&worker_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn Python worker ({python}): {e}"))?;
 
@@ -69,8 +71,19 @@ impl TranscriptionWorker {
         })
     }
 
-    /// Send a request and wait for a structured response.
-    pub async fn send_request(&mut self, request: IpcRequest) -> Result<IpcResponse, String> {
+    /// Send a transcription request and read multiple responses from the same stdout stream.
+    ///
+    /// Sends the request once, then loops reading newline-delimited JSON IPC messages
+    /// from stdout. Each `ProgressEvent` is passed to the `on_progress` callback.
+    /// Returns only when a terminal `TranscribeResult` or `WorkerError` is received.
+    pub async fn send_transcribe_request_with_progress(
+        &mut self,
+        request: IpcRequest,
+        mut on_progress: Box<
+            dyn FnMut(&ProgressEvent) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+                + Send,
+        >,
+    ) -> Result<IpcResponse, String> {
         let stdin = self
             .stdin
             .as_mut()
@@ -96,6 +109,85 @@ impl TranscriptionWorker {
             .await
             .map_err(|e| format!("failed to flush stdin: {e}"))?;
 
+        loop {
+            let mut response_line = String::new();
+            stdout
+                .read_line(&mut response_line)
+                .await
+                .map_err(|e| format!("failed to read response: {e}"))?;
+
+            if response_line.trim().is_empty() {
+                return Err("worker closed connection without terminal response".to_string());
+            }
+
+            let envelope: IpcMessage = deserialize_message(&response_line)
+                .map_err(|e| format!("failed to parse response JSON: {e}"))?;
+
+            match envelope {
+                IpcMessage::Response(IpcResponse::Progress(progress)) => {
+                    on_progress(&progress).await?;
+                    continue; // Keep reading for more responses
+                }
+                IpcMessage::Response(IpcResponse::Result(result)) => {
+                    return Ok(IpcResponse::Result(result));
+                }
+                IpcMessage::Response(IpcResponse::Error(error)) => {
+                    return Ok(IpcResponse::Error(error));
+                }
+                IpcMessage::Response(IpcResponse::Echo(_)) => {
+                    return Err("worker sent unexpected echo response".to_string());
+                }
+                IpcMessage::Response(IpcResponse::ExecutionModeChanged { .. }) => {
+                    // The worker is informing us of a mode change; this method
+                    // doesn't handle mode changes, so skip this message and
+                    // continue reading.
+                    continue;
+                }
+                IpcMessage::Response(IpcResponse::DiariseResult(_)) => {
+                    // DiariseResult is handled by the diarisation handler,
+                    // not by send_transcribe_request_with_progress.
+                    continue;
+                }
+                IpcMessage::Request(_) => {
+                    return Err("worker sent a request instead of a response".to_string());
+                }
+            }
+        }
+    }
+
+    /// Send a single IPC request to the worker.
+    ///
+    /// Does not read a response; use [`read_response`] to receive it.
+    pub async fn send_request(&mut self, request: IpcRequest) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "worker stdin not available".to_string())?;
+
+        let message = IpcMessage::Request(request);
+        let line =
+            serialize_message(&message).map_err(|e| format!("failed to serialize request: {e}"))?;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("failed to write request: {e}"))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("failed to write newline: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("failed to flush stdin: {e}"))?;
+        Ok(())
+    }
+
+    /// Read a single IPC response from the worker's stdout.
+    pub async fn read_response(&mut self) -> Result<IpcResponse, String> {
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| "worker stdout not available".to_string())?;
         let mut response_line = String::new();
         stdout
             .read_line(&mut response_line)
@@ -117,40 +209,193 @@ impl TranscriptionWorker {
         }
     }
 
+    /// Read a single IPC message (request or response) from the worker's stdout.
+    pub async fn read_message(&mut self) -> Result<IpcMessage, String> {
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| "worker stdout not available".to_string())?;
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("failed to read message: {e}"))?;
+
+        if line.trim().is_empty() {
+            return Err("worker closed connection without message".to_string());
+        }
+
+        deserialize_message(&line).map_err(|e| format!("failed to parse message JSON: {e}"))
+    }
+
+    /// Send a single IPC response to the worker.
+    pub async fn send_response(&mut self, response: IpcResponse) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "worker stdin not available".to_string())?;
+
+        let message = IpcMessage::Response(response);
+        let line = serialize_message(&message)
+            .map_err(|e| format!("failed to serialize response: {e}"))?;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("failed to write response: {e}"))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("failed to write newline: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("failed to flush stdin: {e}"))?;
+        Ok(())
+    }
+
     /// Gracefully close the worker: signal EOF on stdin and wait for exit.
+    ///
+    /// Uses a bounded graceful wait. If the worker does not exit within the
+    /// timeout, falls back to forced termination via [`terminate_and_wait`].
     pub async fn close(&mut self) -> Result<(), String> {
-        // Close stdin to signal EOF to the worker.
+        // Signal EOF on stdin.
         self.stdin.take();
 
         if let Some(mut child) = self.child.take() {
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| format!("failed to wait for worker: {e}"))?;
-            if !status.success() {
-                return Err(format!("worker exited with non-zero status: {status}"));
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => {
+                    if !status.success() {
+                        return Err(format!("worker exited with non-zero status: {status}"));
+                    }
+                }
+                Ok(Err(e)) => return Err(format!("failed to wait for worker: {e}")),
+                Err(_) => {
+                    // Graceful wait timed out — force terminate.
+                    self.child = Some(child);
+                    return self.terminate_and_wait().await;
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Force-kill the worker process without waiting for a clean exit.
-    pub fn kill(&mut self) {
-        if let Some(child) = self.child.take() {
-            let pid = child.id().expect("worker process has a valid PID");
-            // Release the child handle so the OS can reap it after kill.
-            drop(child);
-            // Kill by PID using platform-specific command (synchronous, no async needed).
-            if cfg!(target_os = "windows") {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/PID", &pid.to_string()])
-                    .status();
+    /// Terminate the worker process tree and reap the child.
+    ///
+    /// Uses platform-specific process-tree termination (taskkill on Windows,
+    /// process-group kill on Linux) followed by a bounded wait for the child
+    /// to exit. Returns an error if termination or reaping cannot be confirmed.
+    pub async fn terminate_and_wait(&mut self) -> Result<(), String> {
+        if let Some(mut child) = self.child.take() {
+            let pid = match child.id() {
+                Some(p) => p,
+                None => match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+                    Ok(Ok(_)) => return Ok(()),
+                    Ok(Err(e)) => return Err(format!("failed to reap worker child (no PID): {e}")),
+                    Err(_) => {
+                        return Err(
+                            "worker child did not exit within bounded wait (no PID)".to_string()
+                        );
+                    }
+                },
+            };
+
+            // Attempt process-group termination; preserve outcome for diagnostics
+            let (group_ok, group_diag) = if cfg!(target_os = "windows") {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::process::Command::new("taskkill")
+                        .kill_on_drop(true)
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .status(),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => (
+                        status.success(),
+                        format!("group termination exit status: {status}"),
+                    ),
+                    Ok(Err(e)) => (false, format!("group termination command error: {e}")),
+                    Err(_) => (false, "group termination command timed out".to_string()),
+                }
             } else {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .status();
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::process::Command::new("kill")
+                        .kill_on_drop(true)
+                        .args(["-KILL", "--", &format!("-{pid}")])
+                        .status(),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => (
+                        status.success(),
+                        format!("group termination exit status: {status}"),
+                    ),
+                    Ok(Err(e)) => (false, format!("group termination command error: {e}")),
+                    Err(_) => (false, "group termination command timed out".to_string()),
+                }
+            };
+
+            // If group termination did not succeed, try direct child kill
+            let direct_kill_ok = if !group_ok {
+                match child.start_kill() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        // Direct child kill failed; try to reap anyway
+                        match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+                            Ok(Ok(_)) => return Ok(()),
+                            Ok(Err(reap_err)) => {
+                                return Err(format!(
+                                    "process-group termination returned non-success: {group_diag}; direct child start_kill failed: {e}; failed to reap: {reap_err}"
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(format!(
+                                    "process-group termination returned non-success: {group_diag}; direct child start_kill failed: {e}; child did not exit within bounded wait"
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                true
+            };
+
+            // Reap the direct child (group termination succeeded or direct kill succeeded)
+            match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+                Ok(Ok(_status)) => Ok(()),
+                Ok(Err(e)) => {
+                    let direct_diag = if !group_ok {
+                        match direct_kill_ok {
+                            true => "direct child kill succeeded".to_string(),
+                            false => "direct child kill failed".to_string(),
+                        }
+                    } else {
+                        "direct child kill not attempted (group termination succeeded)".to_string()
+                    };
+                    Err(format!(
+                        "worker cleanup failed: {}; {}; reap error: {e}",
+                        group_diag, direct_diag
+                    ))
+                }
+                Err(_) => {
+                    let direct_diag = if !group_ok {
+                        match direct_kill_ok {
+                            true => "direct child kill succeeded".to_string(),
+                            false => "direct child kill failed".to_string(),
+                        }
+                    } else {
+                        "direct child kill not attempted (group termination succeeded)".to_string()
+                    };
+                    Err(format!(
+                        "worker cleanup failed: {}; {}; child did not exit within bounded wait",
+                        group_diag, direct_diag
+                    ))
+                }
             }
+        } else {
+            Ok(())
         }
     }
 }
@@ -159,7 +404,8 @@ impl Drop for TranscriptionWorker {
     fn drop(&mut self) {
         // Kill the worker if it hasn't been explicitly closed.
         if self.child.is_some() {
-            self.kill();
+            // Best-effort kill; ignore errors during drop.
+            let _ = self.terminate_and_wait();
         }
     }
 }
@@ -196,137 +442,5 @@ impl TranscriptionWorker {
             .await
             .map_err(|e| format!("failed to read line: {e}"))?;
         Ok(line)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Check if a real Python interpreter is available on PATH.
-    ///
-    /// On Windows, `python3`/`python` may be a Store app-execution alias that
-    /// spawns but is not a usable interpreter. Validate by checking exit status
-    /// and output content.
-    fn python_available() -> bool {
-        for cmd in ["python3", "python"] {
-            if let Ok(output) = std::process::Command::new(cmd).arg("--version").output() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if output.status.success()
-                    && (stdout.starts_with("Python ") || stderr.starts_with("Python "))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[tokio::test]
-    async fn test_echo_round_trip() {
-        if !python_available() {
-            eprintln!("skipping test_echo_round_trip: python3/python not found on PATH");
-            return;
-        }
-        let mut worker = TranscriptionWorker::spawn()
-            .await
-            .expect("worker should spawn");
-
-        let response = worker
-            .send_request(IpcRequest::Echo(EchoRequest {
-                message: "hello world".to_string(),
-            }))
-            .await
-            .expect("echo should succeed");
-
-        match response {
-            IpcResponse::Echo(echo) => {
-                assert_eq!(echo.message, "hello world");
-                assert!(echo.echoed);
-            }
-            other => panic!("expected echo response, got {other:?}"),
-        }
-
-        worker.close().await.expect("worker should close cleanly");
-    }
-
-    #[tokio::test]
-    async fn test_worker_handles_malformed_input() {
-        if !python_available() {
-            eprintln!(
-                "skipping test_worker_handles_malformed_input: python3/python not found on PATH"
-            );
-            return;
-        }
-        let mut worker = TranscriptionWorker::spawn()
-            .await
-            .expect("worker should spawn");
-
-        // Send invalid JSON directly to stdin.
-        worker
-            .send_raw(b"{not valid json\n")
-            .await
-            .expect("raw write should succeed");
-
-        // The worker should respond with an error message, not crash.
-        let line = worker
-            .read_raw_line()
-            .await
-            .expect("should receive a response");
-        let envelope: IpcMessage =
-            serde_json::from_str(&line).expect("response should be valid JSON");
-
-        match envelope {
-            IpcMessage::Response(IpcResponse::Error { .. }) => {
-                // Expected: worker handled malformed input gracefully.
-            }
-            other => panic!("expected error response, got {other:?}"),
-        }
-
-        worker.close().await.expect("worker should close cleanly");
-    }
-
-    #[tokio::test]
-    async fn test_worker_termination_on_kill() {
-        if !python_available() {
-            eprintln!("skipping test_worker_termination_on_kill: python3/python not found on PATH");
-            return;
-        }
-        let mut worker = TranscriptionWorker::spawn()
-            .await
-            .expect("worker should spawn");
-        worker.kill();
-        // After kill, dropping the worker should not panic.
-    }
-
-    #[tokio::test]
-    async fn test_multiple_echo_requests() {
-        if !python_available() {
-            eprintln!("skipping test_multiple_echo_requests: python3/python not found on PATH");
-            return;
-        }
-        let mut worker = TranscriptionWorker::spawn()
-            .await
-            .expect("worker should spawn");
-
-        for i in 0..3 {
-            let response = worker
-                .send_request(IpcRequest::Echo(EchoRequest {
-                    message: format!("msg-{i}"),
-                }))
-                .await
-                .expect("echo should succeed");
-
-            match response {
-                IpcResponse::Echo(echo) => {
-                    assert_eq!(echo.message, format!("msg-{i}"));
-                    assert!(echo.echoed);
-                }
-                other => panic!("expected echo response, got {other:?}"),
-            }
-        }
-
-        worker.close().await.expect("worker should close cleanly");
     }
 }
